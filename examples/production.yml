@@ -1,0 +1,31 @@
+# Copy to .deploy/workflows only after reviewing the target.
+name: Publish static site
+environment: production
+on:
+  manual: true
+concurrency:
+  group: web
+  strategy: latest-only
+deployment:
+  strategy: atomic
+  rollback:
+    mode: manual
+  health-check:
+    url: https://example.invalid/health
+    expected-status: 200
+    retries: 2
+    interval: 5s
+    timeout: 10s
+steps:
+  - name: Verify output
+    run: if (!(Test-Path dist/index.html)) { throw 'Missing index' }
+  - name: Publish
+    uses: sync
+    with:
+      source: ./dist/
+      mode: tracked
+      on-conflict: fail
+      exclude:
+        - .env
+        - uploads/**
+

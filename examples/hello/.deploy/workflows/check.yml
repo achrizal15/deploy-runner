@@ -1,0 +1,18 @@
+name: Verify workspace
+on:
+  manual: true
+concurrency:
+  strategy: fifo
+steps:
+  - name: Check runner
+    run: |
+      Write-Output "Deploy Runner is ready"
+      Write-Output "PowerShell $($PSVersionTable.PSVersion)"
+  - name: Create artifact
+    run: |
+      "Hello from Deploy Runner" | Set-Content hello.txt
+      Start-Sleep -Seconds 2
+  - name: Verify output
+    run: |
+      if (!(Test-Path hello.txt)) { throw 'Missing artifact' }
+      Get-Content hello.txt

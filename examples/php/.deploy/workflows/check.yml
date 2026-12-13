@@ -1,0 +1,7 @@
+name: PHP check
+steps:
+  - name: Syntax
+    run: php -l index.php
+  - name: Run
+    run: php index.php
+

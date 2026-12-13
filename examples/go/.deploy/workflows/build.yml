@@ -1,0 +1,15 @@
+name: Build Go
+on:
+  manual: true
+concurrency:
+  strategy: fifo
+steps:
+  - name: Test
+    run: go test ./...
+  - name: Build Linux AMD64
+    env:
+      GOOS: linux
+      GOARCH: amd64
+      CGO_ENABLED: "0"
+    run: go build -o dist/app .
+
