@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, nextTick } from "vue";
+import { parse } from "yaml";
+import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -32,7 +34,6 @@ import {
   Globe,
   Eye,
   HardDrive,
-  SlidersHorizontal,
 } from "lucide-vue-next";
 import Maintenance from "./Maintenance.vue";
 import Setup from "./Setup.vue";
@@ -148,7 +149,6 @@ const names: Row = {
   variable: "Variable",
   env: "Environment",
   download: "Runtime",
-  policy: "Workflow",
   remove: "Item",
 };
 const sample = ref(""),
@@ -162,7 +162,17 @@ const history = computed(() =>
     .filter(
       (r) =>
         (page.value !== "Project" || r.pid === project.value) &&
-        match(r.project + " " + r.name + " " + r.status),
+        match(
+          [
+            r.project,
+            r.name,
+            r.status,
+            r.branch,
+            r.commit,
+            r.expected,
+            r.subject,
+          ].join(" "),
+        ),
     )
     .slice(0, page.value === "Overview" ? 6 : 300),
 );
@@ -236,11 +246,22 @@ async function refresh() {
     loading = false;
   }
 }
+let stopRunListener: (() => void) | undefined;
 onMounted(() => {
+  if ("__TAURI_INTERNALS__" in window) {
+    listen<number>("open-run", (event) => show(event.payload))
+      .then((stop) => {
+        stopRunListener = stop;
+      })
+      .catch(() => {});
+  }
   refresh();
   timer = window.setInterval(refresh, 1000);
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => {
+  clearInterval(timer);
+  stopRunListener?.();
+});
 function go(name: string, id = "") {
   page.value = name;
   project.value = id;
@@ -260,6 +281,33 @@ function show(id: number) {
   chosen.value = "";
   refresh();
 }
+const presets = [10, 30, 60, 300];
+const gitTriggers = computed(() => {
+  const entries = new Map<string, number>();
+  if (active.value?.source === "Git Remote") {
+    for (const w of workflows.value) {
+      if (w.error) continue;
+      try {
+        const git = parse(w.raw, { maxAliasCount: 20 })?.on?.git;
+        if (
+          git &&
+          (!git.branches?.length ||
+            git.branches.includes(active.value.branch || "HEAD"))
+        )
+          entries.set(
+            w.id,
+            Number(String(git.interval || "60").replace(/s$/, "")),
+          );
+      } catch {
+        continue;
+      }
+    }
+  }
+  return entries;
+});
+function intervalLabel(n: number) {
+  return n % 60 ? n + "s" : n / 60 + " min";
+}
 function edit(k: string, item?: Row) {
   if (k === "project") return setup(item);
   error.value = "";
@@ -277,6 +325,15 @@ function edit(k: string, item?: Row) {
         project: k === "env" ? project.value : undefined,
         port: "22",
       };
+  if (k === "pollInterval" && item) {
+    form.value.choice =
+      item.pollSeconds == null
+        ? "yaml"
+        : presets.includes(item.pollSeconds)
+          ? String(item.pollSeconds)
+          : "custom";
+    form.value.seconds = item.pollSeconds ?? gitTriggers.value.get(item.id);
+  }
   if (k === "download") form.value.name = "go";
 }
 async function pick(field: string, folder = false) {
@@ -329,7 +386,16 @@ async function act(op: string, args: Row = {}) {
 function submit() {
   const v = form.value;
   const op = modal.value;
-  if (op === "policy") return act(op, { key: v.id, policy: v.policy });
+  if (op === "pollInterval")
+    return act(op, {
+      key: v.id,
+      seconds:
+        v.choice === "yaml"
+          ? null
+          : v.choice === "custom"
+            ? v.seconds
+            : Number(v.choice),
+    });
   if (op === "remove") return act(op, { key: v.id });
   if (op === "download") return act(op, v);
   if (v.scope === "global" && ["secret", "variable"].includes(v.kind))
@@ -338,10 +404,33 @@ function submit() {
   delete v.sessionPassword;
   return act("save", { item });
 }
+const gitCommands = computed(() =>
+  lines.value.filter((l) => l.step === "Git" && l.line.startsWith("git ")),
+);
+async function copyCommit(sha: string) {
+  try {
+    await navigator.clipboard.writeText(sha);
+    notice.value = "Commit SHA copied";
+  } catch {
+    error.value = "Select the commit SHA and press Ctrl+C to copy.";
+  }
+}
 function download() {
+  const r = current.value;
+  const header = [
+    r?.branch && "Git ref: " + r.branch,
+    r?.commit
+      ? "Commit: " + r.commit
+      : r?.expected && "Expected commit: " + r.expected,
+    r?.subject && "Subject: " + r.subject,
+    r?.old && "Snapshot from run #" + r.old,
+  ]
+    .filter(Boolean)
+    .join("\n");
   const url = URL.createObjectURL(
     new Blob(
       [
+        header ? header + "\n\n" : "",
         lines.value
           .map(
             (x) => new Date(x.t).toISOString() + " [" + x.step + "] " + x.line,
@@ -592,7 +681,11 @@ const tone = (v: string) =>
             @click="go('Run history')"
           >
             View all <ChevronRight /></button
-          ><input v-else v-model="query" placeholder="Search runs" />
+          ><input
+            v-else
+            v-model="query"
+            placeholder="Search runs, branch or SHA"
+          />
         </div>
         <div class="box">
           <div class="row labels">
@@ -602,9 +695,13 @@ const tone = (v: string) =>
           <button class="row" v-for="r in history" @click="show(r.id)">
             <span
               ><b>{{ r.name }}</b
-              ><small
-                >#{{ r.id }} · {{ r.project }} · {{ r.trigger }}</small
-              ></span
+              ><small>#{{ r.id }} · {{ r.project }} · {{ r.trigger }}</small
+              ><small v-if="r.branch || r.subject" class="git-title">{{
+                [r.branch, r.subject].filter(Boolean).join(" · ")
+              }}</small>
+              <code v-if="r.commit || r.expected" class="git-sha">{{
+                r.commit || "Expected " + r.expected
+              }}</code></span
             ><span
               ><em :class="tone(r.status)">{{ r.status }}</em></span
             ><span>{{ duration(r) }}</span
@@ -638,23 +735,60 @@ const tone = (v: string) =>
               <small>{{ w.file }} · {{ w.count || 0 }} steps</small>
             </div>
             <div class="spacer" />
-            <button @click="setup(active, w)">Edit workflow</button>
-            <button @click="edit('policy', w)">
-              <SlidersHorizontal /> {{ w.policy }}</button
-            ><button
+            <button @click="setup(active, w)">
+              {{ w.needsSetup ? "Review workflow" : "Edit workflow" }}
+            </button>
+            <button
               v-if="w.scripted"
-              :disabled="!!w.error || w.policy === 'Pending Setup' || busy"
+              :disabled="!!w.error || w.needsSetup || busy"
               @click="act('preview', { key: w.id })"
               title="Run local build steps and package only. Skip publish."
             >
               Build only</button
             ><button
               class="primary"
-              :disabled="!!w.error || w.policy === 'Pending Setup' || busy"
+              :disabled="!!w.error || w.needsSetup || busy"
               @click="act('queue', { key: w.id })"
             >
               <Play /> Run
             </button>
+          </div>
+          <p v-if="w.needsSetup && !w.error">
+            Review and save this workflow to enable deployments.
+          </p>
+          <div v-else-if="!w.error" class="approval-row">
+            <div>
+              <strong>Require approval before deploy</strong>
+              <small>{{
+                w.requireApproval
+                  ? "Each new deployment waits for you to approve it."
+                  : "New deployments start automatically when triggered."
+              }}</small>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              class="approval-switch"
+              aria-label="Require approval before deploy"
+              :aria-checked="w.requireApproval"
+              :disabled="busy"
+              @click="
+                act('setApproval', { key: w.id, required: !w.requireApproval })
+              "
+            >
+              <span>{{ w.requireApproval ? "On" : "Off" }}</span>
+              <span class="track" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div v-if="gitTriggers.has(w.id)" class="bar">
+            <button @click="edit('pollInterval', w)">
+              <RefreshCw /> Check interval ·
+              {{ intervalLabel(w.pollSeconds ?? gitTriggers.get(w.id)) }}
+            </button>
+            <small
+              >{{ active.branch || "HEAD" }} ·
+              {{ w.pollSeconds == null ? "From YAML" : "Local setting" }}</small
+            >
           </div>
           <p v-if="w.error" class="bad">{{ w.error }}</p>
           <details>
@@ -670,7 +804,7 @@ const tone = (v: string) =>
       <template v-else-if="current"
         ><div class="actions runbar">
           <em :class="tone(current.status)">{{ current.status }}</em><code>{{
-            current.commit?.slice(0, 9) || current.environment
+            current.environment
           }}</code
           ><span>{{ duration(current) }}</span>
           <div class="spacer" />
@@ -713,6 +847,38 @@ const tone = (v: string) =>
             <RefreshCw /> Redeploy as New
           </button>
         </div>
+        <section
+          class="box git-info"
+          v-if="
+            current.commit ||
+            current.expected ||
+            current.branch ||
+            gitCommands.length
+          "
+        >
+          <div>
+            <b>Git</b> {{ current.branch }}
+            <span v-if="current.old">
+              · Snapshot from run #{{ current.old }}</span
+            >
+          </div>
+          <div v-if="current.subject">{{ current.subject }}</div>
+          <div class="git-ref" v-if="current.commit || current.expected">
+            {{ current.commit ? "Commit" : "Expected commit" }}
+            <code class="git-sha">{{
+              current.commit || current.expected
+            }}</code>
+            <button @click="copyCommit(current.commit || current.expected)">
+              Copy SHA
+            </button>
+          </div>
+          <details v-if="gitCommands.length">
+            <summary>Git commands ({{ gitCommands.length }})</summary>
+            <code v-for="line in gitCommands" :key="line.id">{{
+              line.line
+            }}</code>
+          </details>
+        </section>
         <div class="box step-list" v-if="steps.length">
           <button
             v-for="step in steps"
@@ -835,7 +1001,7 @@ const tone = (v: string) =>
             (
               {
                 remove: "Remove " + form.name + "?",
-                policy: "Workflow setup",
+                pollInterval: "Git check interval",
                 detect: "Detected runtimes",
                 download: "Download runtime",
                 snapshot: "Snapshot YAML",
@@ -867,20 +1033,35 @@ const tone = (v: string) =>
       <p v-else-if="modal === 'remove'">
         This removes the saved configuration. Source files stay on disk.
       </p>
-      <template v-else-if="modal === 'policy'"
-        ><label
-          >Approval policy<select v-model="form.policy">
-            <option>Pending Setup</option>
-            <option>Auto Trust</option>
-            <option>Approval on Change</option>
-            <option>Manual Approval</option>
-          </select></label
-        >
+      <template v-else-if="modal === 'pollInterval'">
+        <p>{{ form.name }} · {{ active?.branch || "HEAD" }}</p>
+        <label
+          >Check interval
+          <select v-model="form.choice">
+            <option value="yaml">
+              Follow YAML ({{ intervalLabel(gitTriggers.get(form.id) ?? 60) }})
+            </option>
+            <option v-for="n in presets" :key="n" :value="String(n)">
+              {{ intervalLabel(n) }}
+            </option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label v-if="form.choice === 'custom'"
+          >Seconds (1–86400)
+          <input
+            type="number"
+            v-model.number="form.seconds"
+            required
+            min="1"
+            max="86400"
+            step="1"
+          />
+        </label>
         <p>
-          Review the workflow before activation. Commands run with the runner
-          account’s permissions.
+          This runner checks for new commits while it is online. Saving here
+          keeps your workflow file and approval setting unchanged.
         </p>
-        <pre>{{ form.raw }}</pre>
       </template>
       <template v-else>
         <label v-if="modal !== 'download'"

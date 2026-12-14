@@ -151,6 +151,31 @@ fn git(p: &V, args: &[&str]) -> Result<String> {
     }
     output(co.args(args))
 }
+// Only trace runner-owned arguments. Never persist remote URLs or SSH options.
+fn git_line(args: &[&str]) -> String {
+    let mut line = String::from("git");
+    for (i, &arg) in args.iter().enumerate() {
+        line.push(' ');
+        if i > 0 && args[i - 1] == "--" {
+            line.push_str("<source>");
+        } else if !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./:=\\".contains(&b))
+        {
+            line.push_str(arg);
+        } else {
+            line.push('\'');
+            line.push_str(&arg.replace(char::is_control, " ").replace('\'', "''"));
+            line.push('\'');
+        }
+    }
+    line
+}
+fn traced_git(c: &Connection, id: i64, p: &V, args: &[&str]) -> Result<String> {
+    log(c, id, "Git", &git_line(args));
+    git(p, args)
+}
 fn branch(p: &V) -> &str {
     if s(p, "branch").is_empty() {
         "HEAD"
@@ -169,7 +194,11 @@ fn prepare(c: &Connection, id: i64, r: &mut V, p: &V, w: &V) -> Result<()> {
             "Snapshot sumber berubah"
         );
         copy(&snap(n), &dest, false)?;
-        r["commit"] = prev["commit"].clone();
+        for key in ["commit", "branch", "subject"] {
+            r[key] = prev[key].clone();
+        }
+        set(c, id, r)?;
+        log(c, id, "Snapshot", &format!("Reused snapshot from run #{n}"));
         r["localYaml"] = prev["localYaml"].clone();
     } else if p["source"] == "Local Folder" {
         copy(Path::new(s(p, "path")), &dest, true)?;
@@ -184,7 +213,14 @@ fn prepare(c: &Connection, id: i64, r: &mut V, p: &V, w: &V) -> Result<()> {
             "Sumber Git tidak valid"
         );
         let d = dest.to_str().context("Lokasi Git")?;
-        git(p, &["clone", "--no-local", "--no-checkout", "--", src, d])?;
+        r["branch"] = json!(branch(p));
+        set(c, id, r)?;
+        traced_git(
+            c,
+            id,
+            p,
+            &["clone", "--no-local", "--no-checkout", "--", src, d],
+        )?;
         let b = branch(p);
         ensure!(!b.starts_with('-'), "Branch tidak valid");
         let rev = if b == "HEAD" {
@@ -193,7 +229,9 @@ fn prepare(c: &Connection, id: i64, r: &mut V, p: &V, w: &V) -> Result<()> {
             format!("refs/remotes/origin/{b}")
         };
         let checkout = r["expected"].as_str().unwrap_or(&rev);
-        git(
+        traced_git(
+            c,
+            id,
             p,
             &[
                 "-C",
@@ -205,14 +243,22 @@ fn prepare(c: &Connection, id: i64, r: &mut V, p: &V, w: &V) -> Result<()> {
                 checkout,
             ],
         )?;
-        r["commit"] = json!(git(p, &["-C", d, "rev-parse", "HEAD"])?);
+        r["commit"] = json!(traced_git(c, id, p, &["-C", d, "rev-parse", "HEAD"])?);
+        set(c, id, r)?;
+        log(c, id, "Git", s(r, "commit"));
+        if let Ok(subject) = traced_git(c, id, p, &["-C", d, "log", "-1", "--format=%s", "HEAD"]) {
+            r["subject"] = json!(subject
+                .replace(char::is_control, " ")
+                .chars()
+                .take(256)
+                .collect::<String>());
+            set(c, id, r)?;
+        }
         let folder = dest.join(".deploy/workflows");
         let file = folder.join(s(w, "file"));
         if p["source"] == "Git Remote" && p["localYaml"] == true && !file.try_exists()? {
-            ensure!(
-                w["policy"] == "Manual Approval",
-                "YAML lokal memerlukan Manual Approval"
-            );
+            // A fallback outside the Git commit always requires approval.
+            // Both check and execute enforce this on the recorded snapshot.
             release::relative(s(w, "file"))?;
             for path in [dest.join(".deploy"), folder.clone()] {
                 if !path.try_exists()? {
@@ -323,7 +369,7 @@ fn runtimes(
         result.1,
     ))
 }
-fn pick(versions: &Map<String, String>, all: &[V]) -> (Vec<V>, Vec<String>) {
+pub(crate) fn pick(versions: &Map<String, String>, all: &[V]) -> (Vec<V>, Vec<String>) {
     let mut paths = vec![];
     let mut missing = vec![];
     for (name, ver) in versions {
@@ -348,7 +394,7 @@ fn pick(versions: &Map<String, String>, all: &[V]) -> (Vec<V>, Vec<String>) {
     }
     (paths, missing)
 }
-fn requirements(w: &Workflow, p: &V, src: &Path) -> Result<Map<String, String>> {
+pub(crate) fn requirements(w: &Workflow, p: &V, src: &Path) -> Result<Map<String, String>> {
     let mut versions = w.runtime.clone();
     versions.retain(|_, v| !v.is_empty());
     for x in s(p, "versions").split(',').filter(|x| !x.trim().is_empty()) {
@@ -613,11 +659,7 @@ fn execute(id: i64) -> Result<()> {
         r["target"] == target_key(&e),
         "Target berubah. Buat deployment baru."
     );
-    if (r["localYaml"] == true
-        || (w["policy"] != "Auto Trust"
-            && !(w["policy"] == "Approval on Change" && w["approved"] == r["hash"])))
-        && get(&c, &format!("approval{id}")) != s(&r, "hash")
-    {
+    if requires_approval(&w, &r) && get(&c, &format!("approval{id}")) != s(&r, "hash") {
         change(&c, id, "Running", "Awaiting Approval")?;
         return Ok(());
     }
@@ -699,7 +741,7 @@ fn execute(id: i64) -> Result<()> {
                     );
                     if p["source"] == "Git Remote" && r["trigger"] != "Redeploy" {
                         ensure!(
-                            remote_head(&p)? == s(&r, "commit"),
+                            read_head(&p, |line| log(&c, id, "Git", line))? == s(&r, "commit"),
                             "Branch berubah saat build. Publikasi dibatalkan."
                         );
                     }
@@ -799,6 +841,20 @@ fn target_key(e: &V) -> V {
         s(e, "path").trim_end_matches('/')
     ))
 }
+fn requires_approval(w: &V, r: &V) -> bool {
+    r["localYaml"] == true || w["policy"] != "Auto Trust"
+}
+
+#[test]
+fn only_explicit_auto_runs_without_approval() {
+    let auto = json!({"policy":"Auto Trust"});
+    assert!(!requires_approval(&auto, &json!({})));
+    assert!(requires_approval(&auto, &json!({"localYaml":true})));
+    for policy in ["Manual Approval", "Approval on Change", "Pending Setup", ""] {
+        assert!(requires_approval(&json!({"policy":policy}), &json!({})));
+    }
+}
+
 fn check(c: &Connection, id: i64, prepare_new: bool) -> Result<()> {
     let mut r = run(c, id)?;
     let w = one(c, s(&r, "workflow"))?;
@@ -836,7 +892,7 @@ fn check(c: &Connection, id: i64, prepare_new: bool) -> Result<()> {
     let approved = get(c, &format!("approval{id}")) == s(&r, "hash");
     let next=if !e.is_null()&&c.query_row("select count(*) from runs where id>? and status='Success' and json_extract(v,'$.target')=?",params![id,s(&r,"target")],|r|r.get::<_,i64>(0))?>0{"Superseded"}
  else if !missing.is_empty(){log(c,id,"Runtime",&format!("Missing: {}",missing.join(", ")));"Waiting for Runtime"}
- else if approved||(r["localYaml"]!=true && (w["policy"]=="Auto Trust"||(w["policy"]=="Approval on Change"&&w["approved"]==r["hash"]))){"Queued"}else{"Awaiting Approval"};
+ else if approved || !requires_approval(&w,&r){"Queued"}else{"Awaiting Approval"};
     change(
         c,
         id,
@@ -876,15 +932,17 @@ fn task(id: i64, state: &str) {
     log(&c, id, "Runner", &status(&c, id));
 }
 pub(crate) fn remote_head(p: &V) -> Result<String> {
+    read_head(p, |_| {})
+}
+fn read_head(p: &V, trace: impl FnOnce(&str)) -> Result<String> {
     let reference = if branch(p) == "HEAD" {
         "HEAD".to_owned()
     } else {
         format!("refs/heads/{}", branch(p))
     };
-    let reply = git(
-        p,
-        &["ls-remote", "--exit-code", "--", s(p, "remote"), &reference],
-    )?;
+    let args = ["ls-remote", "--exit-code", "--", s(p, "remote"), &reference];
+    trace(&git_line(&args));
+    let reply = git(p, &args)?;
     let (sha, name) = reply
         .split_once('\t')
         .context("Referensi Git tidak ditemukan")?;
@@ -896,6 +954,35 @@ pub(crate) fn remote_head(p: &V) -> Result<String> {
     );
     Ok(sha.to_owned())
 }
+pub(crate) fn poll_seconds(w: &V, g: &Git) -> Result<u64> {
+    match w.get("pollSeconds").filter(|v| !v.is_null()) {
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=86400).contains(n))
+            .context("Check interval must be 1–86400 whole seconds"),
+        None => secs(&g.interval, 60),
+    }
+}
+
+#[test]
+fn polling_override_is_optional_and_bounded() {
+    let g = Git {
+        interval: "30s".into(),
+        ..Default::default()
+    };
+    assert_eq!(poll_seconds(&json!({}), &g).unwrap(), 30);
+    assert_eq!(
+        poll_seconds(&json!({"pollSeconds":null}), &Git::default()).unwrap(),
+        60
+    );
+    for n in [1, 10, 45, 86400] {
+        assert_eq!(poll_seconds(&json!({"pollSeconds":n}), &g).unwrap(), n);
+    }
+    for invalid in [json!(0), json!(-1), json!(86401), json!(1.5), json!("10")] {
+        assert!(poll_seconds(&json!({"pollSeconds":invalid}), &g).is_err());
+    }
+}
+
 fn triggers() -> Result<()> {
     let c = db()?;
     for w in list(&c, "workflow")? {
@@ -933,15 +1020,17 @@ fn triggers() -> Result<()> {
             );
             let last = get(&c, &key);
             if now() - get(&c, &format!("{key}:time")).parse::<i64>().unwrap_or(0)
-                < secs(&g.interval, 60)? as i64
+                < poll_seconds(&w, &g)? as i64
             {
                 continue;
             }
             put(&c, &format!("{key}:time"), &now().to_string())?;
-            if let Ok(head) = remote_head(&p) {
+            let mut command = String::new();
+            if let Ok(head) = read_head(&p, |line| command.push_str(line)) {
                 if !head.is_empty() && head != last {
                     if !last.is_empty() {
-                        queue_at(&c, &w, "Git Remote", None, Some(&head))?;
+                        let id = queue_at(&c, &w, "Git Remote", None, Some(&head))?;
+                        log(&c, id, "Git", &command);
                     }
                     put(&c, &key, &head)?;
                 }
@@ -965,7 +1054,7 @@ pub fn worker() -> Result<()> {
     c.execute_batch("UPDATE runs SET status='Interrupted' WHERE status in ('Preparing','Running','Restoring'); COMMIT;")?;
     let mut live: Vec<(i64, V, thread::JoinHandle<()>)> = vec![];
     let mut timer = None::<thread::JoinHandle<Result<()>>>;
-    let mut tick = 0;
+    let mut last_check = 0;
     if root().join("installed").exists() {
         maintenance::probe(&c)?;
     }
@@ -980,10 +1069,10 @@ pub fn worker() -> Result<()> {
             continue;
         }
         put(&c, "beat", &now().to_string())?;
-        if tick % 20 == 0 && timer.as_ref().is_none_or(|h| h.is_finished()) {
+        if now() != last_check && timer.as_ref().is_none_or(|h| h.is_finished()) {
+            last_check = now();
             timer = Some(thread::spawn(triggers));
         }
-        tick += 1;
         live.retain(|x| !x.2.is_finished());
         let mut stmt=c.prepare("select id,status,v from runs where status in ('Pending','Checking','Queued','Restoring') order by id")?;
         let rows = stmt
@@ -1070,7 +1159,9 @@ pub fn smoke() -> Result<()> {
         json!({"op":"save","item":{"name":"Sample","kind":"project","source":"Local Folder","path":temp.join("example")}}),
     )?;
     let key = format!("{}:demo.yml", p.as_str().unwrap());
-    request(json!({"op":"policy","key":key,"policy":"Auto Trust"}))?;
+    let mut w = one(&c, &key)?;
+    w["policy"] = json!("Auto Trust");
+    save(&c, &w)?;
     let id = queue(&c, &one(&c, &key)?, "Manual", None)?;
     thread::spawn(worker);
     for _ in 0..100 {

@@ -169,7 +169,19 @@ fn poll_branch(c: &Connection, base: &str, p: V, mut w: V) -> Result<()> {
     git(&p, &["-C", base, "branch", "-f", "production", "main"])?;
     change(c, run_id, "Pending", "Preparing")?;
     check(c, run_id, true)?;
-    assert_eq!(run(c, run_id)?["commit"], observed);
+    let history = run(c, run_id)?;
+    assert_eq!(history["commit"], observed);
+    assert_eq!(history["branch"], "production");
+    assert_eq!(history["subject"], "main only");
+    let trace: String = c.query_row(
+        "select group_concat(line, char(10)) from logs where run=? and step='Git'",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    assert!(trace.contains("git ls-remote --exit-code -- <source> refs/heads/production"));
+    assert!(trace.contains("git clone --no-local --no-checkout -- <source>"));
+    assert!(trace.contains(&format!("checkout --detach {observed}")));
+    assert!(trace.contains("rev-parse HEAD"));
     assert_eq!(
         fs::read_to_string(snap(run_id).join("test.txt"))?,
         "main changed"
@@ -218,4 +230,17 @@ fn direct_sync_conflict_and_backup() -> Result<()> {
     second.restore()?;
     assert_eq!(fs::read_to_string(dest.join("index.html"))?, "hotfix");
     Ok(())
+}
+
+#[test]
+fn git_history_masks_url_and_quotes_paths() {
+    assert_eq!(
+        git_line(&[
+            "clone",
+            "--",
+            "https://user:secret@host/repo?key=hidden",
+            "a b's"
+        ]),
+        "git clone -- <source> 'a b''s'"
+    );
 }

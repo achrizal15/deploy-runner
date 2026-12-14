@@ -25,7 +25,6 @@ const info = ref<Row>(),
   error = ref(""),
   busy = ref(false),
   res = ref<Row>({}),
-  manual = ref(false),
   server = ref(""),
   path = ref(""),
   folder = ref(""),
@@ -117,7 +116,6 @@ function select() {
   }
   server.value = env.value?.server || "";
   path.value = env.value?.path || dest.value || "/var/www/" + p.value.name;
-  manual.value = false;
   verified.value = "";
   folder.value = "";
   resolve();
@@ -195,13 +193,7 @@ function save(run = false) {
     }
     if (loaded.value !== p.value.path)
       throw Error("Scan the selected folder first");
-    const write =
-      original.value === null ||
-      dirty.value ||
-      server.value ||
-      manual.value ||
-      run;
-    if (write) await api("validate", { raw: raw.value });
+    await api("validate", { raw: raw.value });
     if (!res.value.selected || dirty.value) await resolve();
     if (
       server.value &&
@@ -233,20 +225,16 @@ function save(run = false) {
         !props.items.some((i) => i.kind === "runtime" && i.path === item.path)
       )
         await api("save", { item });
-    let rid;
-    if (write) {
-      const key = await api("writeWorkflow", {
-        project: id,
-        file: file.value,
-        original: original.value,
-        raw: raw.value,
-        server: server.value,
-        path: path.value,
-        manual: manual.value || run,
-      });
-      original.value = raw.value;
-      if (run) rid = await api("queue", { key });
-    }
+    const key = await api("writeWorkflow", {
+      project: id,
+      file: file.value,
+      original: original.value,
+      raw: raw.value,
+      server: server.value,
+      path: path.value,
+    });
+    original.value = raw.value;
+    const rid = run ? await api("queue", { key }) : undefined;
     emit("done", id, rid);
   });
 }
@@ -300,8 +288,9 @@ watch(path, () => {
       /></label>
       <template v-if="info">
         <div class="strip">
-          <strong>{{ info.template }}</strong
-          ><span>{{ info.git ? "Git detected" : "Local files" }}</span
+          <strong>{{ info.template }}</strong><span>{{
+            info.git ? "Git detected" : "Local files"
+          }}</span
           ><span>{{
             info.files.length
               ? info.files.length +
@@ -442,7 +431,7 @@ watch(path, () => {
             :checked="!!spec.on?.git"
             @change="toggleGit"
           />
-          Watch pushes to {{ p.branch }} · every 30 seconds</label
+          Watch pushes to {{ p.branch }} · 30s default</label
         >
         <p v-if="original === null">
           Review the template before deployment. Add your service restart and
@@ -453,10 +442,6 @@ watch(path, () => {
           Git uses the workflow in the selected commit. Commit changes to an
           existing workflow before deploying.
         </p>
-        <label
-          ><input type="checkbox" v-model="manual" /> Enable with Manual
-          Approval</label
-        >
         <p v-if="dirty">
           This will update {{ file }} on disk. Review your changes before
           saving.
@@ -476,7 +461,7 @@ watch(path, () => {
             :disabled="busy || verified !== target"
             @click="save(true)"
           >
-            Save &amp; request approval
+            Save &amp; run
           </button>
         </div>
       </footer>

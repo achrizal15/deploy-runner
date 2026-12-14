@@ -4,6 +4,16 @@ Aplikasi Windows x64 untuk mengelola deployment dari komputer sendiri. Runner, p
 
 [Unduh rilis terbaru](https://github.com/achrizal15/deploy-runner/releases/latest) dalam bentuk installer atau ZIP portable. Gunakan satu salinan aplikasi pada satu waktu.
 
+## Riwayat Git
+
+Di **Run history**, cari berdasarkan branch, judul commit, atau sebagian SHA. Buka satu run untuk menyalin SHA lengkap lewat **Copy SHA**. Label **Expected commit** menunjukkan target yang belum dikonfirmasi oleh checkout.
+
+Mulai v0.3.6, **Git commands** dan **Export** memuat perintah Git bawaan runner. Alamat sumber diganti dengan `<source>`. Perintah di terminal pengguna atau di dalam skrip workflow tidak dilacak. Redeploy memakai snapshot dari run asal. Run lama tetap menampilkan SHA jika tersedia.
+
+## Setup melalui agen
+
+Lihat [Deploy Runner MCP](MCP.md) untuk mendaftarkan project dari Codex atau klien MCP lokal lain.
+
 ## Mulai dengan Smart Setup
 
 1. Pasang **Setup** atau ekstrak **Portable** ke folder yang bisa ditulis pengguna dan buka `deploy-runner.exe`. Windows memerlukan WebView2, Git, OpenSSH, PowerShell dan curl.
@@ -12,13 +22,19 @@ Aplikasi Windows x64 untuk mengelola deployment dari komputer sendiri. Runner, p
 4. Pilih **Add Server** atau gunakan server tersimpan. Gunakan password terenkripsi atau SSH key dan host key yang sudah diverifikasi. Pilih **Browse server** untuk menelusuri folder yang ada. **Test connection & folder** memeriksa koneksi dan hak baca. Periksa izin tulis dan restart sebelum deploy.
 5. Di **Visual**, seret langkah atau gunakan tombol panah dan **Add step**. Gunakan **YAML** untuk konfigurasi lanjutan. Templat memakai sinkronisasi langsung dan backup incremental. Go menargetkan Linux AMD64. Sesuaikan output build, dependensi server, restart, migrasi dan health check. Templat tidak menjalankan migrasi database otomatis.
 6. **Save** menyimpan workflow di folder proyek. Untuk sumber Git, commit file pada branch yang dipakai. Git Remote mendukung pilihan **Use local YAML if absent from branch** dengan persetujuan manual. Jika file sudah ada di branch, runner memakai versi commit tersebut. Gunakan **Rescan** setelah mengedit file di luar aplikasi.
-7. Pilih **Save & request approval** atau **Pending Setup → Manual Approval → Save → Run**. Periksa commit dan **Snapshot**, kemudian pilih **Approve**. Lihat **Run history** untuk 300 run terakhir. **Export** menyimpan baris log yang telah dimuat.
+7. Pada **Projects → Workflows**, gunakan sakelar **Require approval before deploy**. **On** meminta persetujuan untuk setiap deployment. Periksa commit dan **Snapshot**, lalu pilih **Approve**. **Off** menjalankan deployment langsung ketika dipicu. Run yang sudah menunggu persetujuan tetap memerlukan keputusan. Workflow yang baru disimpan langsung memakai **On**. Untuk workflow yang ditemukan lewat **Rescan**, buka **Review workflow** dan pilih **Save** setelah memeriksanya. Lihat **Run history** untuk 300 run terakhir. **Export** menyimpan baris log yang telah dimuat.
 
 Untuk uji tanpa server, pilih **Try example** di dashboard kosong atau gunakan contoh [Go](examples/go), [Bun](examples/bun) dan [PHP](examples/php) sebagai Local Folder. Pada strategi `scripted`, urutan akhir wajib `archive` kemudian `publish`. **Build only** tetap menjalankan perintah lokal. Tinjau workflow dan uji di staging lebih dahulu.
 
+## Interval pemeriksaan Git
+
+Pada **Projects → Workflows**, pilih **Check interval** untuk workflow Git Remote yang memantau branch aktif. Pilih 10 detik, 30 detik, 1 menit, 5 menit, atau **Custom** (1–86400 detik). **Save** menyimpan interval pada runner ini tanpa mengubah YAML atau kebijakan approval. **Follow YAML** mengembalikan interval dari workflow. Waktu pemeriksaan juga dipengaruhi durasi koneksi Git dan antrean pemeriksaan.
+
 ## Mode eksekusi
 
-Desktop berjalan selama aplikasi terbuka. Data berada di `%LOCALAPPDATA%\DeployRunner`. Tunggu deployment selesai sebelum menutup aplikasi.
+Tombol **X** menyembunyikan jendela ke system tray. Klik ikon tray atau buka kembali aplikasi untuk menampilkan jendela. Pilih **Quit Deploy Runner** di menu tray setelah deployment selesai untuk keluar. Mode desktop memerlukan sesi Windows yang aktif. Buka aplikasi kembali setelah login. Data berada di `%LOCALAPPDATA%\DeployRunner`.
+
+Windows mengirim notifikasi saat deployment menunggu approval, selesai, gagal, dibatalkan, terputus, atau di-rollback. Klik notifikasi untuk membuka detail run. Persetujuan hanya diberikan lewat tombol **Approve**. Gunakan **Settings → Test notification** untuk memeriksa notifikasi. Saat memakai Windows Service, biarkan aplikasi desktop aktif di tray untuk menerima notifikasi.
 
 Gunakan **Settings → Enable Background Service** untuk menjalankan runner sebagai `NT SERVICE\DeployRunner`. Periksa ringkasan, pilih kredensial yang diizinkan, lalu konfirmasi migrasi dan permintaan administrator. Runner menunggu pekerjaan aktif, menyalin database, riwayat, snapshot dan runtime terkelola ke `%ProgramData%\DeployRunner`, lalu mengecek akses dari akun service. Database desktop tetap disimpan. Migrasi menolak menimpa database service yang sudah ada.
 

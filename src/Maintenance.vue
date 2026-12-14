@@ -36,6 +36,15 @@ async function check(silent = false) {
     checking.value = false;
   }
 }
+const alertResult = ref("");
+async function testNotification() {
+  try {
+    await invoke("api", { a: { op: "testNotification" } });
+    alertResult.value = "Test sent. Check Windows Notification Center.";
+  } catch (e) {
+    alertResult.value = String(e);
+  }
+}
 let timer: number;
 onMounted(() => {
   check(true);
@@ -88,6 +97,21 @@ async function start(op: string) {
   </div>
   <div v-if="show" class="box block">
     <div class="bar">
+      <h3>Windows notifications</h3>
+      <button @click="testNotification">Test notification</button>
+    </div>
+    <p>
+      Closing the window keeps Deploy Runner in the system tray. Click a
+      notification to review an approval or deployment result.
+    </p>
+    <p>
+      To stop desktop notifications, right-click the tray icon and select Quit
+      Deploy Runner.
+    </p>
+    <p v-if="alertResult">{{ alertResult }}</p>
+  </div>
+  <div v-if="show" class="box block">
+    <div class="bar">
       <h3>Background Service</h3>
       <em><Activity /> {{ state.service ? "Installed" : "Desktop only" }}</em>
     </div>
@@ -95,7 +119,7 @@ async function start(op: string) {
       {{
         state.service
           ? "The runner works independently of this window."
-          : "Enable deployment while the desktop app is closed. Requires administrator approval."
+          : "Desktop mode runs until you quit or sign out. Enable the service to run without signing in. Requires administrator approval."
       }}
     </p>
     <code>{{ state.directory }}</code>
@@ -110,9 +134,7 @@ async function start(op: string) {
         ><h3>Review migration</h3>
         <p>
           Copy
-          {{
-            state.items.filter((i: any) => i.kind === "project").length
-          }}
+          {{ state.items.filter((i: any) => i.kind === "project").length }}
           projects, workflows, environments, variables, runtimes, snapshots,
           history and logs. The desktop data stays on disk. Choose which
           credentials to copy to the service account.
@@ -129,8 +151,8 @@ async function start(op: string) {
           }}</label
         >
         <p>
-          Check service access after restart. Failed access checks return
-          workflows to Pending Setup.
+          Check service access after restart. If access checks fail, review the
+          affected workflows before deploying.
         </p>
         <label class="option"
           ><input type="checkbox" v-model="confirm" /> I approve migration and

@@ -12,8 +12,10 @@ use std::{
     thread,
     time::Duration,
 };
+mod desktop;
 mod host;
 mod maintenance;
+mod mcp;
 mod release;
 mod remote;
 mod runner;
@@ -208,6 +210,11 @@ fn request(mut a: V) -> Result<V> {
             let mut data = list(&c, "")?;
             for v in &mut data {
                 let encrypted = v.as_object_mut().unwrap().remove("encrypted");
+                if v["kind"] == "workflow" {
+                    v["needsSetup"] = json!(v["policy"] == "Pending Setup");
+                    v["requireApproval"] = json!(v["policy"] != "Auto Trust");
+                    v.as_object_mut().unwrap().remove("policy");
+                }
                 if v["kind"] == "server" {
                     v["savedPassword"] = json!(encrypted.is_some());
                 }
@@ -313,15 +320,44 @@ fn request(mut a: V) -> Result<V> {
             return Ok(v["id"].clone());
         }
         "scan" => scan(&c, &one(&c, s(&a, "key"))?)?,
-        "policy" => {
+        "pollInterval" => {
+            c.execute_batch("BEGIN IMMEDIATE")?;
             let mut w = one(&c, s(&a, "key"))?;
             ensure!(
-                s(&w, "kind") == "workflow" && w["error"].is_null(),
-                "Periksa YAML"
+                w["kind"] == "workflow" && w["missing"] != true,
+                "Workflow unavailable"
             );
-            w["policy"] = a["policy"].clone();
-            w["approved"] = json!(hash(s(&w, "raw")));
+            let p = one(&c, s(&w, "project"))?;
+            let git = parse(s(&w, "raw"))?
+                .on
+                .git
+                .context("Enable Git monitoring first")?;
+            ensure!(p["source"] == "Git Remote", "Git Remote required");
+            w["pollSeconds"] = a.get("seconds").context("Missing interval")?.clone();
+            runner::poll_seconds(&w, &git)?;
             save(&c, &w)?;
+            c.execute_batch("COMMIT")?;
+        }
+        "setApproval" => {
+            let required = a["required"]
+                .as_bool()
+                .context("Choose whether to require approval")?;
+            c.execute_batch("BEGIN IMMEDIATE")?;
+            let mut w = one(&c, s(&a, "key"))?;
+            ensure!(
+                w["kind"] == "workflow"
+                    && w["error"].is_null()
+                    && w["missing"] != true
+                    && w["policy"] != "Pending Setup",
+                "Review and save the workflow first"
+            );
+            w["policy"] = json!(if required {
+                "Manual Approval"
+            } else {
+                "Auto Trust"
+            });
+            save(&c, &w)?;
+            c.execute_batch("COMMIT")?;
         }
         "remove" => {
             c.execute(
@@ -366,13 +402,15 @@ fn request(mut a: V) -> Result<V> {
         "approve" => {
             c.execute_batch("BEGIN IMMEDIATE")?;
             let r = run(&c, id)?;
-            let mut w = one(&c, s(&r, "workflow"))?;
+            let w = one(&c, s(&r, "workflow"))?;
+            ensure!(
+                w["missing"] != true && w["policy"] != "Pending Setup",
+                "Review the workflow first"
+            );
             ensure!(
                 change(&c, id, "Awaiting Approval", "Checking")?,
                 "Persetujuan kedaluwarsa"
             );
-            w["approved"] = r["hash"].clone();
-            save(&c, &w)?;
             put(&c, &format!("approval{id}"), s(&r, "hash"))?;
             c.execute_batch("COMMIT")?;
         }
@@ -392,7 +430,12 @@ fn request(mut a: V) -> Result<V> {
     Ok(V::Null)
 }
 #[tauri::command]
-async fn api(a: V) -> std::result::Result<V, String> {
+async fn api(app: tauri::AppHandle, a: V) -> std::result::Result<V, String> {
+    if s(&a, "op") == "testNotification" {
+        return desktop::test(&app)
+            .map(|_| V::Null)
+            .map_err(|e| e.to_string());
+    }
     let restart = matches!(s(&a, "op"), "update" | "migrate");
     let value =
         tauri::async_runtime::spawn_blocking(move || request(a).map_err(|e| format!("{e:#}")))
@@ -408,6 +451,7 @@ fn main() -> Result<()> {
         return remote::askpass(&blob);
     }
     match std::env::args().nth(1).as_deref() {
+        Some("--mcp") => return mcp::serve(),
         Some("--complete-update") => {
             let c = db()?;
             maintenance::integrity(&c)?;
@@ -446,12 +490,21 @@ fn main() -> Result<()> {
         _ => (),
     }
     init()?;
-    if !root().join("installed").exists() {
-        thread::spawn(|| {
-            let _ = runner::worker();
-        });
-    }
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            desktop::open(app)
+        }))
+        .setup(|app| {
+            desktop::setup(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.hide().is_ok() {
+                    api.prevent_close();
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![api])
         .run(tauri::generate_context!())?;

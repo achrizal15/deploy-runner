@@ -170,10 +170,11 @@ pub fn write(c: &Connection, a: &V) -> Result<V> {
         save(c, &e)?;
     }
     if changed {
-        item["policy"] = json!("Pending Setup");
         item["approved"] = V::Null;
     }
-    if a["manual"] == true {
+    // Saving the reviewed workflow completes setup. Source or target changes
+    // reset its policy before this point. Ordinary edits keep the user's choice.
+    if item["policy"] != "Auto Trust" {
         item["policy"] = json!("Manual Approval");
     }
     save(c, &item)?;
@@ -223,7 +224,15 @@ mod tests {
         let mut req =
             json!({"project":"a","file":"a.yml","raw":"name: Example\nsteps: [{run: echo}]\n"});
         write(&db, &req)?;
+        let mut item = one(&db, "a:a.yml")?;
+        assert_eq!(item["policy"], "Manual Approval");
+        item["policy"] = json!("Auto Trust");
+        save(&db, &item)?;
         assert!(write(&db, &req).is_err());
+        req["original"] = req["raw"].clone();
+        req["raw"] = json!("name: Updated\nsteps: [{run: echo}]\n");
+        write(&db, &req)?;
+        assert_eq!(one(&db, "a:a.yml")?["policy"], "Auto Trust");
         req["original"] = req["raw"].clone();
         req["raw"] = json!("bad: true");
         assert!(write(&db, &req).is_err());

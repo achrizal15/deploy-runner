@@ -551,3 +551,95 @@ select:focus-visible {
     padding: 14px;
   }
 }
+
+.approval-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-top: 1px solid #e3eae5;
+  margin: 16px 0;
+  padding-top: 16px;
+  font-size: 14px;
+}
+.approval-row small {
+  display: block;
+  margin-top: 4px;
+}
+.approval-switch {
+  border: 0;
+  padding: 7px;
+  gap: 10px;
+}
+.approval-switch .track {
+  display: block;
+  width: 40px;
+  height: 24px;
+  background: #68766f;
+  border-radius: 16px;
+  padding: 3px;
+  box-sizing: border-box;
+}
+.approval-switch .track::before {
+  content: "";
+  display: block;
+  height: 18px;
+  width: 18px;
+  background: white;
+  border-radius: 50%;
+  transition: transform 0.15s;
+}
+.approval-switch[aria-checked="true"] .track {
+  background: var(--ink);
+}
+.approval-switch[aria-checked="true"] .track::before {
+  transform: translateX(16px);
+}
+
+.row > span:first-child {
+  min-width: 0;
+  padding-right: 10px;
+}
+.git-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.git-sha,
+.git-info details code {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    12px/1.55 Consolas,
+    monospace;
+  margin-top: 4px;
+  color: #226447;
+}
+.git-info {
+  margin-bottom: 16px;
+  padding: 14px 20px;
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.git-info b {
+  margin-right: 6px;
+}
+.git-ref {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.git-ref .git-sha {
+  margin: 0;
+  font-size: 13px;
+  user-select: all;
+}
+.git-info summary {
+  cursor: pointer;
+  color: var(--dim);
+}
