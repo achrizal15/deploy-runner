@@ -7,6 +7,7 @@ use std::{
 };
 use walkdir::WalkDir;
 pub mod preview;
+mod storage;
 #[cfg(test)]
 mod tests;
 pub fn queue(c: &Connection, w: &V, trigger: &str, old: Option<i64>) -> Result<i64> {
@@ -574,7 +575,7 @@ fn stream(
         .stderr(Stdio::piped())
         .stdin(input)
         .spawn()?;
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(4096);
     for pipe in [
         Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
         Box::new(child.stderr.take().unwrap()),
@@ -594,7 +595,32 @@ fn stream(
     drop(tx);
     loop {
         match rx.recv_timeout(Duration::from_millis(150)) {
-            Ok(l) => log(c, id, name, &mask(&l, vals)),
+            Ok(first) => {
+                let mut lines = vec![mask(&first, vals)];
+                let deadline = std::time::Instant::now() + Duration::from_millis(25);
+                while lines.len() < 128 {
+                    let Some(left) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    let Ok(line) = rx.recv_timeout(left) else {
+                        break;
+                    };
+                    lines.push(mask(&line, vals));
+                }
+                let mut retry = Duration::from_millis(100);
+                while let Err(error) = storage::write_lines(c, id, name, &lines) {
+                    storage::report("build logs", Some(id), &error);
+                    if !storage::contended(&error)
+                        || host::STOP.load(Ordering::SeqCst)
+                        || status(c, id) == "Cancelled"
+                    {
+                        break;
+                    }
+                    thread::sleep(retry);
+                    retry = (retry * 2).min(Duration::from_secs(2));
+                }
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             _ => (),
         }
@@ -685,7 +711,7 @@ fn execute(id: i64) -> Result<()> {
     let mut package = None;
     let result = (|| -> Result<()> {
         for (i, step) in spec.steps.iter().enumerate() {
-            ensure!(status(&c, id) == "Running", "Cancelled");
+            storage::require_running(&c, id)?;
             let label = format!(
                 "{} · {}",
                 i + 1,
@@ -750,7 +776,7 @@ fn execute(id: i64) -> Result<()> {
                         release::publish_command(base, &step.with.script, &pkg.digest, &stamp)?;
                     let mut co = remote::ssh(&e["host"])?;
                     co.arg(script);
-                    ensure!(status(&c, id) == "Running", "Cancelled");
+                    storage::require_running(&c, id)?;
                     log(&c, id, &label, &format!("Release {base}/releases/{stamp}"));
                     stream(
                         &c,
@@ -789,7 +815,7 @@ fn execute(id: i64) -> Result<()> {
             }
             log(&c, id, &label, "Completed");
         }
-        ensure!(status(&c, id) == "Running", "Cancelled");
+        storage::require_running(&c, id)?;
         remote.activate()?;
         switched = true;
         if let Some(h) = &spec.deployment.health_check {
@@ -1055,90 +1081,106 @@ pub fn worker() -> Result<()> {
     let mut live: Vec<(i64, V, thread::JoinHandle<()>)> = vec![];
     let mut timer = None::<thread::JoinHandle<Result<()>>>;
     let mut last_check = 0;
+    let mut last_beat = 0;
+    let mut delay = Duration::from_millis(100);
     if root().join("installed").exists() {
         maintenance::probe(&c)?;
     }
     while !host::STOP.load(Ordering::SeqCst) {
-        if maintenance::paused(&c) {
+        let tick = (|| -> Result<()> {
+            if maintenance::paused(&c) {
+                live.retain(|x| !x.2.is_finished());
+                if live.is_empty() && timer.as_ref().is_none_or(|t| t.is_finished()) {
+                    put(&c, "idle", &get(&c, "pause"))?;
+                }
+                storage::heartbeat(&c, &mut last_beat)?;
+                thread::sleep(Duration::from_millis(250));
+                return Ok(());
+            }
+            storage::heartbeat(&c, &mut last_beat)?;
+            if now() != last_check && timer.as_ref().is_none_or(|h| h.is_finished()) {
+                last_check = now();
+                timer = Some(thread::spawn(triggers));
+            }
             live.retain(|x| !x.2.is_finished());
-            if live.is_empty() && timer.as_ref().is_none_or(|t| t.is_finished()) {
-                put(&c, "idle", &get(&c, "pause"))?;
-            }
-            put(&c, "beat", &now().to_string())?;
-            thread::sleep(Duration::from_millis(250));
-            continue;
-        }
-        put(&c, "beat", &now().to_string())?;
-        if now() != last_check && timer.as_ref().is_none_or(|h| h.is_finished()) {
-            last_check = now();
-            timer = Some(thread::spawn(triggers));
-        }
-        live.retain(|x| !x.2.is_finished());
-        let mut stmt=c.prepare("select id,status,v from runs where status in ('Pending','Checking','Queued','Restoring') order by id")?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, state, raw) in rows {
-            if live.iter().any(|x| x.0 == id) {
-                continue;
-            }
-            let r: V = serde_json::from_str(&raw)?;
-            let phase = match state.as_str() {
-                "Pending" => "Preparing",
-                "Checking" => "Checking",
-                "Restoring" => "Restoring",
-                _ => "Running",
-            };
-            if phase == "Preparing"
-                && c.query_row(
-                    "select count(*) from runs where id<? and w=? and status='Preparing'",
-                    params![id, s(&r, "workflow")],
-                    |row| row.get::<_, i64>(0),
-                )? > 0
-            {
-                continue;
-            }
-            if phase == "Running" || phase == "Restoring" {
-                if phase=="Running" && matches!(s(&r,"strategy"),""|"fifo") && c.query_row("select count(*) from runs where id<? and json_extract(v,'$.group')=? and status in ('Checking','Queued','Waiting for Runtime','Awaiting Approval')",params![id,s(&r,"group")],|row|row.get::<_,i64>(0))?>0{continue}
-                let same = live
-                    .iter()
-                    .filter(|x| x.1["group"] == r["group"])
-                    .collect::<Vec<_>>();
-                if phase == "Running"
-                    && matches!(s(&r, "strategy"), "latest-only" | "cancel-previous")
+            let mut stmt=c.prepare("select id,status,v from runs where status in ('Pending','Checking','Queued','Restoring') order by id")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, state, raw) in rows {
+                if live.iter().any(|x| x.0 == id) {
+                    continue;
+                }
+                let r: V = serde_json::from_str(&raw)?;
+                let phase = match state.as_str() {
+                    "Pending" => "Preparing",
+                    "Checking" => "Checking",
+                    "Restoring" => "Restoring",
+                    _ => "Running",
+                };
+                if phase == "Preparing"
+                    && c.query_row(
+                        "select count(*) from runs where id<? and w=? and status='Preparing'",
+                        params![id, s(&r, "workflow")],
+                        |row| row.get::<_, i64>(0),
+                    )? > 0
                 {
-                    if c.query_row("select count(*) from runs where id>? and status='Queued' and json_extract(v,'$.group')=?",params![id,s(&r,"group")],|row|row.get::<_,i64>(0))?>0{change(&c,id,"Queued","Superseded")?;continue}
-                    if r["strategy"] == "cancel-previous" {
-                        for x in &same {
-                            if x.0 < id {
-                                change(&c, x.0, "Running", "Cancelled")?;
+                    continue;
+                }
+                if phase == "Running" || phase == "Restoring" {
+                    if phase=="Running" && matches!(s(&r,"strategy"),""|"fifo") && c.query_row("select count(*) from runs where id<? and json_extract(v,'$.group')=? and status in ('Checking','Queued','Waiting for Runtime','Awaiting Approval')",params![id,s(&r,"group")],|row|row.get::<_,i64>(0))?>0{continue}
+                    let same = live
+                        .iter()
+                        .filter(|x| x.1["group"] == r["group"])
+                        .collect::<Vec<_>>();
+                    if phase == "Running"
+                        && matches!(s(&r, "strategy"), "latest-only" | "cancel-previous")
+                    {
+                        if c.query_row("select count(*) from runs where id>? and status='Queued' and json_extract(v,'$.group')=?",params![id,s(&r,"group")],|row|row.get::<_,i64>(0))?>0{change(&c,id,"Queued","Superseded")?;continue}
+                        if r["strategy"] == "cancel-previous" {
+                            for x in &same {
+                                if x.0 < id {
+                                    change(&c, x.0, "Running", "Cancelled")?;
+                                }
                             }
                         }
                     }
-                }
-                if same.len()
-                    >= if r["strategy"] == "parallel" {
-                        r["limit"].as_u64().unwrap_or(2) as usize
-                    } else {
-                        1
+                    if same.len()
+                        >= if r["strategy"] == "parallel" {
+                            r["limit"].as_u64().unwrap_or(2) as usize
+                        } else {
+                            1
+                        }
+                    {
+                        continue;
                     }
-                {
-                    continue;
+                    if !r["target"].is_null() && live.iter().any(|x| x.1["target"] == r["target"]) {
+                        continue;
+                    }
                 }
-                if !r["target"].is_null() && live.iter().any(|x| x.1["target"] == r["target"]) {
-                    continue;
+                if live.len() < 6 && change(&c, id, &state, phase)? {
+                    live.push((id, r, thread::spawn(move || task(id, phase))))
                 }
             }
-            if live.len() < 6 && change(&c, id, &state, phase)? {
-                live.push((id, r, thread::spawn(move || task(id, phase))))
+            Ok(())
+        })();
+        if let Err(error) = tick {
+            storage::report("worker tick", None, &error);
+            // Dropping live detaches build threads and loses target ownership.
+            if !storage::contended(&error) && live.iter().all(|x| x.2.is_finished()) {
+                return Err(error);
             }
+            thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(2));
+            continue;
         }
+        delay = Duration::from_millis(100);
         thread::sleep(Duration::from_millis(350));
     }
     put(&c, "beat", "0")?;
