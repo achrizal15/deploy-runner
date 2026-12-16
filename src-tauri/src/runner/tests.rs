@@ -190,6 +190,11 @@ fn poll_branch(c: &Connection, base: &str, p: V, mut w: V) -> Result<()> {
 }
 #[test]
 fn direct_sync_conflict_and_backup() -> Result<()> {
+    direct_sync_fixture(0)?;
+    direct_sync_fixture(10)
+}
+
+fn direct_sync_fixture(assets: usize) -> Result<()> {
     if !Path::new(r"C:\Program Files\Git\usr\bin\bash.exe").is_file() {
         return Ok(());
     }
@@ -211,11 +216,20 @@ fn direct_sync_conflict_and_backup() -> Result<()> {
     c.execute_batch("create table runs(id integer,status text);insert into runs values(1,'Running'),(2,'Running');create table kv(k text primary key,v text);")?;
     let d = Deployment::default();
     let mut opts = Options::default();
+    for n in 0..assets {
+        fs::write(work.join(format!("asset-{n}.js")), format!("file {n}"))?;
+    }
     let mut first = remote::Deploy::new(&env, 1, &d)?;
     first.sync(&work, &opts, &c)?;
     first.commit(&c)?;
     assert_eq!(fs::read_to_string(dest.join("index.html"))?, "v1");
     assert_eq!(fs::read_to_string(dest.join("keep.txt"))?, "keep");
+    for n in 0..assets {
+        let asset = format!("asset-{n}.js");
+        assert_eq!(fs::read_to_string(dest.join(&asset))?, format!("file {n}"));
+        fs::remove_file(work.join(asset))?;
+    }
+    fs::write(work.join("new.js"), "new")?;
     fs::write(dest.join("index.html"), "hotfix")?;
     fs::write(work.join("index.html"), "v2")?;
     let mut second = remote::Deploy::new(&env, 2, &d)?;
@@ -227,7 +241,11 @@ fn direct_sync_conflict_and_backup() -> Result<()> {
     opts.on_conflict = "backup".into();
     second.sync(&work, &opts, &c)?;
     assert_eq!(fs::read_to_string(dest.join("index.html"))?, "v2");
+    assert!(!dest.join("asset-1.js").exists());
+    assert!(dest.join("new.js").exists());
     second.restore()?;
+    assert_eq!(dest.join("asset-1.js").exists(), assets > 1);
+    assert!(!dest.join("new.js").exists());
     assert_eq!(fs::read_to_string(dest.join("index.html"))?, "hotfix");
     Ok(())
 }

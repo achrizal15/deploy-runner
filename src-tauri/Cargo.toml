@@ -1,6 +1,6 @@
 [package]
 name="deploy-runner"
-version="0.3.6"
+version="0.3.7"
 edition="2021"
 default-run="deploy-runner"
 [build-dependencies]
@@ -25,6 +25,7 @@ sha2="0.10"
 semver="1"
 globset="0.4"
 walkdir="2"
+tempfile="3"
 windows-service="0.8"
 zip= {version="4",default-features=false,features= ["deflate"] }
 [features]

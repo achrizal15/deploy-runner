@@ -5,7 +5,7 @@ pub struct Archive {
     pub file: PathBuf,
     pub digest: String,
 }
-fn digest(file: &Path) -> Result<String> {
+pub(crate) fn digest(file: &Path) -> Result<String> {
     let mut sha = Sha256::new();
     std::io::copy(&mut fs::File::open(file)?, &mut sha)?;
     Ok(format!("{:x}", sha.finalize()))

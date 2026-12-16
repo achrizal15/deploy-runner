@@ -316,6 +316,21 @@ impl<'a> Deploy<'a> {
                 changes.push((name.clone(), false, false));
             }
         }
+        // Never remove the active JS bundle before its replacement is ready.
+        changes.sort_by_key(|(name, ..)| {
+            if !files.contains_key(name) {
+                2
+            } else if name == "index.html" {
+                1
+            } else {
+                0
+            }
+        });
+        if changes.len() >= 8 {
+            self.sync_batch(c, &changes, &files, &local, &server)?;
+            self.manifest.push((key, serde_json::to_string(&next)?));
+            return Ok(());
+        }
         for (name, exists, force) in changes {
             ensure!(status(c, self.id) == "Running", "Cancelled");
             let dst = format!("{to}/{name}");
@@ -344,6 +359,92 @@ impl<'a> Deploy<'a> {
             }
         }
         self.manifest.push((key, serde_json::to_string(&next)?));
+        Ok(())
+    }
+    fn sync_batch(
+        &self,
+        c: &Connection,
+        changes: &[(String, bool, bool)],
+        files: &Map<String, PathBuf>,
+        local: &Map<String, String>,
+        server: &Map<String, String>,
+    ) -> Result<()> {
+        let backup = self.d.strategy != "atomic" && self.d.backup.mode != "disabled";
+        let temp = tempfile::tempdir()?;
+        let payload = temp.path().join("payload");
+        fs::create_dir(&payload)?;
+        let mut plan = String::new();
+        let mut checks = String::new();
+        let mut uploads = 0;
+        for (i, (name, exists, force)) in changes.iter().enumerate() {
+            rel(name)?;
+            let action = if let Some(file) = files.get(name) {
+                // Numeric archive members isolate user-controlled paths from tar.
+                fs::copy(file, payload.join(i.to_string()))?;
+                checks.push_str(&format!("{}  {i}\n", local[name]));
+                uploads += 1;
+                "put"
+            } else {
+                "delete"
+            };
+            let save = if !exists && backup {
+                "new"
+            } else if *exists && (*force || (backup && self.d.backup.mode != "full")) {
+                "copy"
+            } else {
+                "skip"
+            };
+            let before = server.get(name).map(String::as_str).unwrap_or("-");
+            plan.push_str(&format!("{action} {save} {i} {before} {name}\n"));
+        }
+        fs::write(payload.join("plan"), plan)?;
+        fs::write(payload.join("checks"), checks)?;
+        let archive = temp.path().join("changes.tar.gz");
+        output(
+            cmd("tar.exe")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&payload)
+                .arg("."),
+        )?;
+        let digest = release::digest(&archive)?;
+        ensure!(status(c, self.id) == "Running", "Cancelled");
+        let count = changes.len();
+        log(
+            c,
+            self.id,
+            "Sync",
+            &format!(
+                "One archive: {uploads} uploads, {} deletions, {} bytes",
+                count - uploads,
+                archive.metadata()?.len()
+            ),
+        );
+        let script = format!(
+            "set -eu\nto='{}'\nbak='{}'\ndigest='{digest}'\n{}",
+            self.to,
+            self.bak,
+            include_str!("sync-batch.sh").replace("\r\n", "\n")
+        );
+        output(
+            ssh(self.h)?
+                .arg(script)
+                .stdin(Stdio::from(fs::File::open(archive)?)),
+        )?;
+        ensure!(status(c, self.id) == "Running", "Cancelled");
+        for (name, ..) in changes {
+            log(
+                c,
+                self.id,
+                if files.contains_key(name) {
+                    "Upload"
+                } else {
+                    "Delete"
+                },
+                name,
+            );
+        }
         Ok(())
     }
     pub fn activate(&self) -> Result<()> {
@@ -397,11 +498,35 @@ impl<'a> Deploy<'a> {
         } else {
             let (b, t) = (&self.bak, &self.to);
             let added = self.sh(&format!("cat {b}/new"))?;
+            // Reinstall the previous assets before removing files introduced by the failed run.
+            // Only pass validated filenames on stdin, never execute the server's list as a script.
             for file in added.lines() {
                 rel(file)?;
-                self.sh(&format!("test \"$(realpath -m {t}/{file})\" = \"$(realpath {t})/{file}\"; rm -f -- {t}/{file}"))?;
             }
-            self.sh(&format!("cp -a {b}/files/. {t}/"))?;
+            let temp = tempfile::tempdir()?;
+            let list = temp.path().join("added");
+            fs::write(
+                &list,
+                if added.is_empty() {
+                    String::new()
+                } else {
+                    format!("{added}\n")
+                },
+            )?;
+            let script = format!(
+                r#"set -eu
+root=$(realpath {t})
+cp -a {b}/files/. {t}/
+while IFS= read -r file; do
+    test "$(realpath -m "{t}/$file")" = "$root/$file"
+    rm -f -- "{t}/$file"
+done"#
+            );
+            output(
+                ssh(self.h)?
+                    .arg(script)
+                    .stdin(Stdio::from(fs::File::open(list)?)),
+            )?;
         }
         Ok(())
     }

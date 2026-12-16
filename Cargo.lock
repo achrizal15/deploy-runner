@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-runner"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -717,6 +717,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
+ "tempfile",
  "tokio",
  "uuid",
  "walkdir",
